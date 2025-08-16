@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <title>Forest Metaverse – VRM Mobile (Fix Freeze)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <style>
+    html,body{margin:0;height:100%;background:#10141a;color:#eaeaf0;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Arial;overscroll-behavior:none;-webkit-user-select:none;user-select:none}
+    #myCanvas{display:block;width:100vw;height:100vh;touch-action:none}
+    .hud{position:fixed;inset:0;pointer-events:none}
+    .badge{position:fixed;left:12px;top:12px;font-size:12px;background:#2b2f3a;border:1px solid rgba(255,255,255,.1);padding:6px 8px;border-radius:8px;opacity:.9}
+    .fileBtn{position:fixed;left:12px;top:48px;pointer-events:auto}
+    .fileBtn input{display:none}
+    .fileBtn label{display:inline-block;padding:8px 12px;border-radius:10px;background:#2b2f3a;border:1px solid rgba(255,255,255,.1);cursor:pointer}
+    .joyArea{position:fixed;left:10px;bottom:10px;width:160px;height:160px;pointer-events:auto;touch-action:none}
+    .joyBase,.joyKnob{position:absolute;border-radius:9999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+    .joyBase{width:140px;height:140px;left:10px;bottom:10px}
+    .joyKnob{width:70px;height:70px;left:0;top:0;transform:translate(50px,50px)}
+    .btnRow{position:fixed;right:12px;bottom:12px;display:flex;gap:8px;pointer-events:auto}
+    .btn{background:rgba(20,22,26,.8);border:1px solid rgba(255,255,255,.1);border-radius:12px;color:#fff;padding:10px 14px;font-size:14px;cursor:pointer}
+    .toast{position:fixed;right:12px;top:12px;background:rgba(22,24,28,.95);border:1px solid rgba(255,255,255,.12);padding:8px 10px;border-radius:10px;font-size:12px;pointer-events:none;opacity:0;transition:opacity .2s;max-width:60ch}
+    .toast.show{opacity:1}
+  </style>
+
+  <!-- CDN Import Map -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+      "pixiv/three-vrm": "https://unpkg.com/@pixiv/three-vrm@3.3.6/lib/three-vrm.module.min.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <canvas id="myCanvas" aria-label="3D 表示領域"></canvas>
+
+  <div class="hud">
+    <div class="badge">Forest Metaverse (VRM) – Mobile</div>
+
+    <div class="fileBtn">
+      <input id="vrmFileInput" type="file" accept=".vrm" />
+      <label for="vrmFileInput">VRMを読み込む</label>
+    </div>
+
+    <div class="joyArea" id="joyArea" aria-label="移動スティック">
+      <div class="joyBase" aria-hidden="true"></div>
+      <div class="joyKnob" id="joyKnob" aria-hidden="true"></div>
+    </div>
+
+    <div class="btnRow" role="group" aria-label="操作ボタン">
+      <button class="btn" id="runBtn" type="button" aria-pressed="false">RUN</button>
+      <button class="btn" id="resetBtn" type="button">RESET</button>
+    </div>
+
+    <div class="toast" id="toast"></div>
+  </div>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
+    import { VRMLoaderPlugin } from "pixiv/three-vrm";
+    import * as SkeletonUtils from "three/addons/utils/SkeletonUtils.js";
+
+    /* ---------- トースト & セーフ実行 ---------- */
+    const toast = document.getElementById("toast");
+    function showToast(msg){ toast.textContent = msg; toast.classList.add("show"); setTimeout(()=>toast.classList.remove("show"), 4500); }
+    const safe = (fn)=>(...a)=>{ try{ return fn(...a); } catch(e){ console.error(e); showToast(e?.message || "runtime error"); } };
+
+    /* ---------- Three.js 初期化（順序を変更：まず描く） ---------- */
+    const canvas = document.getElementById("myCanvas");
+    const DPR = Math.min(2, window.devicePixelRatio || 1);
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias:true, powerPreference:"high-performance" });
+    renderer.setPixelRatio(DPR);
+    renderer.setClearColor(0x10141a, 1);
+
+    const scene = new THREE.Scene();
+
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 300);
+    camera.position.set(0, 2.6, 8);
+
+    // サイズ0対策：ResizeObserverで常に更新
+    const ro = new ResizeObserver(entries=>{
+      const rect = entries[0].contentRect;
+      const w = Math.max(1, Math.floor(rect.width));
+      const h = Math.max(1, Math.floor(rect.height));
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    });
+    ro.observe(canvas);
+
+    // 明るめのライティング
+    const hemi = new THREE.HemisphereLight(0xddeeff, 0x223344, 1.2);
+    const sun  = new THREE.DirectionalLight(0xffffff, 1.0);
+    sun.position.set(-8, 14, 8);
+    scene.add(hemi, sun);
+
+    // 地面（常に見える）
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(400, 400),
+      new THREE.MeshStandardMaterial({ color:0x3a4a3a, roughness:.9 })
+    );
+    ground.rotation.x = -Math.PI/2;
+    scene.add(ground);
+
+    // まずはフォールバックの回転キューブ（これが見えれば描画は生きている）
+    const cube = new THREE.Mesh(
+      new THREE.BoxGeometry(1.2,1.2,1.2),
+      new THREE.MeshStandardMaterial({ color:0xffcc66, metalness:.1, roughness:.6 })
+    );
+    cube.position.set(-2, 0.8, 0);
+    scene.add(cube);
+
+    /* ---------- 森（軽量インスタンス） ---------- */
+    (function makeForest(){
+      const trunks = new THREE.InstancedMesh(
+        new THREE.CylinderGeometry(0.15, 0.2, 2.0, 6),
+        new THREE.MeshStandardMaterial({ color:0x7b5e57, roughness:.9 }),
+        120
+      );
+      const leaves = new THREE.InstancedMesh(
+        new THREE.ConeGeometry(1.0, 2.2, 8),
+        new THREE.MeshStandardMaterial({ color:0x2f8f3a, roughness:.7 }),
+        120
+      );
+      const m = new THREE.Matrix4();
+      let i=0;
+      while(i<120){
+        const r = THREE.MathUtils.randFloat(18, 110);
+        const t = THREE.MathUtils.randFloat(0, Math.PI*2);
+        const x = Math.cos(t)*r, z = Math.sin(t)*r;
+        if (Math.hypot(x,z) < 12) continue;
+        m.makeTranslation(x, 1.0, z); m.multiply(new THREE.Matrix4().makeScale(1, THREE.MathUtils.randFloat(0.8,1.3), 1));
+        trunks.setMatrixAt(i, m);
+        m.makeTranslation(x, 2.2, z); m.multiply(new THREE.Matrix4().makeScale(THREE.MathUtils.randFloat(0.8,1.2),THREE.MathUtils.randFloat(0.9,1.3),THREE.MathUtils.randFloat(0.8,1.2)));
+        leaves.setMatrixAt(i, m);
+        i++;
+      }
+      scene.add(trunks, leaves);
+    })();
+
+    /* ---------- VRM + アニメ（落ちても描画は継続） ---------- */
+    const gltfLoader = new GLTFLoader(); gltfLoader.register(p=>new VRMLoaderPlugin(p));
+    const fbxLoader  = new FBXLoader();
+    function loadVRM(url){
+      return new Promise((resolve)=>{
+        gltfLoader.load(url, g=>resolve(g.userData.vrm), undefined,
+          err=>{ console.warn("VRM load failed:", url, err); resolve(null); });
+      });
+    }
+    function loadMixamoClip(url, vrm){
+      return new Promise((resolve)=>{
+        fbxLoader.load(url, fbx=>{
+          const src = fbx.animations?.[0]; if(!src){ resolve(null); return; }
+          let clip=null; try{
+            vrm?.humanoid?.resetNormalizedPose?.();
+            clip = SkeletonUtils.retargetClip(vrm.scene, fbx, src, { useTargetMatrix:true, preserveIK:false });
+            clip.tracks = clip.tracks.filter(t=>t?.times?.length);
+          }catch(e){ console.error("retarget failed:", e); }
+          resolve(clip);
+        }, undefined, err=>{ console.error("FBX load failed:", url, err); resolve(null); });
+      });
+    }
+
+    let vrm=null, mixer=null;
+    let idleAction=null, walkAction=null, currentAction=null;
+    function crossFade(to, d=0.18){ if(!to || currentAction===to) return; if(currentAction) currentAction.fadeOut(d); to.reset().fadeIn(d).play(); currentAction=to; }
+
+    async function setupVRM(v){
+      if(vrm) scene.remove(vrm.scene);
+      vrm = v;
+      vrm.scene.traverse(o=>o.frustumCulled=false);
+      vrm.scene.position.set(0,0,4);
+      scene.add(vrm.scene);
+      mixer = new THREE.AnimationMixer(vrm.scene);
+      idleAction = walkAction = currentAction = null;
+      const [idleClip, walkClip] = await Promise.all([
+        loadMixamoClip("./asset/animation/idle.fbx", vrm),
+        loadMixamoClip("./asset/animation/walk.fbx", vrm)
+      ]);
+      if(idleClip){ idleAction = mixer.clipAction(idleClip); idleAction.setLoop(THREE.LoopRepeat,Infinity); idleAction.weight=0; }
+      if(walkClip){ walkAction = mixer.clipAction(walkClip); walkAction.setLoop(THREE.LoopRepeat,Infinity); walkAction.weight=0; }
+      if(idleAction) crossFade(idleAction,.2); else if(walkAction) crossFade(walkAction,.2);
+    }
+
+    // 自動VRM（失敗しても動作継続）
+    (async ()=>{
+      const v = await loadVRM("./asset/vrm/test.vrm");
+      if(!v) showToast("VRMが見つかりません。左上から読み込めます。");
+      else   await setupVRM(v);
+    })();
+
+    // 手動VRM
+    document.getElementById("vrmFileInput")?.addEventListener("change", safe(async (e)=>{
+      const f = e.target.files?.[0]; if(!f) return;
+      const url = URL.createObjectURL(f);
+      const v = await loadVRM(url);
+      if(v) await setupVRM(v);
+    }));
+
+    /* ---------- 入力（ジョイスティック＋RUN / キーボード） ---------- */
+    const joyArea = document.getElementById("joyArea");
+    const joyKnob = document.getElementById("joyKnob");
+    const runBtn  = document.getElementById("runBtn");
+    document.getElementById("resetBtn").onclick = ()=> location.reload();
+
+    let joyActive=false, joyId=null, jx=0, jy=0;
+    const base={x:80,y:80,r:60};
+    function setKnob(dx,dy){ const len=Math.hypot(dx,dy),cl=Math.min(len,base.r); const nx=(dx/(len||1))*cl, ny=(dy/(len||1))*cl; joyKnob.style.transform=`translate(${50+nx/1.2}px,${50+ny/1.2}px)`; }
+    function onJoyDown(e){ const p=e.changedTouches?e.changedTouches[0]:e; joyActive=true; joyId=p.identifier??"mouse"; const r=joyArea.getBoundingClientRect(); base.x=p.clientX-r.left; base.y=p.clientY-r.top; setKnob(0,0); jx=0; jy=0; }
+    function onJoyMove(e){ if(!joyActive) return; const pts=e.changedTouches?[...e.changedTouches]:[e]; const t=pts.find(t=>(t.identifier??"mouse")===joyId); if(!t) return; const r=joyArea.getBoundingClientRect(); const dx=t.clientX-r.left-base.x, dy=t.clientY-r.top-base.y; const len=Math.hypot(dx,dy),cl=Math.min(len,base.r); const nx=(dx/(len||1))*cl, ny=(dy/(len||1))*cl; jx=nx/base.r; jy=ny/base.r; setKnob(nx,ny); }
+    function onJoyUp(){ joyActive=false; jx=0; jy=0; setKnob(0,0); }
+    joyArea.addEventListener("pointerdown", onJoyDown);
+    joyArea.addEventListener("pointermove", onJoyMove);
+    joyArea.addEventListener("pointerup", onJoyUp);
+    joyArea.addEventListener("pointercancel", onJoyUp);
+    joyArea.addEventListener("touchstart", onJoyDown, {passive:false});
+    joyArea.addEventListener("touchmove", onJoyMove, {passive:false});
+    joyArea.addEventListener("touchend", onJoyUp);
+
+    let run=false; runBtn.addEventListener("click", ()=>{ run=!run; runBtn.setAttribute("aria-pressed", String(run)); });
+
+    const keys={w:false,a:false,s:false,d:false,shift:false};
+    addEventListener("keydown",(e)=>{ const k=e.key.toLowerCase(); if(k in keys) keys[k]=true; });
+    addEventListener("keyup",(e)=>{ const k=e.key.toLowerCase(); if(k in keys) keys[k]=false; });
+
+    const player={yaw:0,speedWalk:1.8,speedRun:3.0,radius:0.45};
+
+    function movementVector(){
+      if(joyActive) return new THREE.Vector3(jx,0,jy);
+      return new THREE.Vector3((keys.d?1:0)-(keys.a?1:0),0,(keys.s?1:0)-(keys.w?1:0));
+    }
+
+    /* ---------- ループ：renderer.setAnimationLoop で安定化 ---------- */
+    const clock = new THREE.Clock();
+    function updatePlayer(dt){
+      if(!vrm) return;
+      const obj = vrm.scene;
+      const dir = movementVector();
+      if(dir.lengthSq()>0){
+        dir.normalize();
+        const camYaw = Math.atan2(camera.position.x-obj.position.x, camera.position.z-obj.position.z);
+        const worldDir = new THREE.Vector3(
+          Math.sin(camYaw)*-dir.z + Math.cos(camYaw)*dir.x, 0,
+          Math.cos(camYaw)*-dir.z - Math.sin(camYaw)*dir.x
+        ).normalize();
+        const speed = (run||keys.shift)?player.speedRun:player.speedWalk;
+        obj.position.addScaledVector(worldDir, speed*dt);
+        const targetYaw = Math.atan2(worldDir.x, worldDir.z);
+        const dYaw = ((targetYaw-player.yaw+Math.PI*3)%(Math.PI*2))-Math.PI;
+        player.yaw += dYaw * Math.min(1, dt*10);
+        obj.rotation.y = player.yaw;
+        if(walkAction){ walkAction.timeScale=(run||keys.shift)?1.25:1.0; crossFade(walkAction,.12); }
+      }else if(idleAction){ crossFade(idleAction,.18); }
+    }
+
+    renderer.setAnimationLoop(safe(()=>{
+      const dt = clock.getDelta();
+      cube.rotation.y += dt * 0.8;          // フォールバックが回っていれば凍結していない
+      if(vrm) vrm.update(dt);
+      if(mixer) mixer.update(dt);
+      updatePlayer(dt);
+      renderer.render(scene, camera);
+    }));
+
+    // グローバル未捕捉エラーも画面に表示
+    window.addEventListener("error",(e)=>{ console.error(e.error||e.message); showToast("スクリプトエラー：Consoleを確認してください。"); });
+    window.addEventListener("unhandledrejection",(e)=>{ console.error(e.reason); showToast("読み込みに失敗：アセットのパスを確認してください。"); });
+
+  </script>
+</body>
+</html>

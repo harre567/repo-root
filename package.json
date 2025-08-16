@@ -1,0 +1,16 @@
+{
+  "name": "vrm-forest-metaverse",
+  "version": "1.0.0",
+  "private": true,
+  "description": "VRM forest metaverse (mobile) - Render",
+  "engines": {
+    "node": ">=18 <=22"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "build": "echo \"no build step\""
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
